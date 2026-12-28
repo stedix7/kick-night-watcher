@@ -1,0 +1,63 @@
+name: Kick Night Watcher
+
+on:
+  schedule:
+    # TR 22:45 (UTC 19:45) — 15 dk cron gecikme payiyla 23:00'te yayinda olur
+    - cron: "45 19 * * *"
+  workflow_dispatch:
+    inputs:
+      duration_min:
+        description: "Izleme suresi (dakika)"
+        required: false
+        default: "255"
+      streamers:
+        description: "Izlenecek Kick kanallari (virgullu)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - name: Depoyu al
+        uses: actions/checkout@v4
+
+      - name: Python 3.12 kur
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: FFmpeg ve bagimliliklari kur
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          pip install -q -r requirements.txt
+
+      - name: Gece Nobetcisini calistir
+        env:
+          WATCH_STREAMERS: ${{ github.event.inputs.streamers || secrets.WATCH_STREAMERS }}
+          WATCH_DURATION_MIN: ${{ github.event.inputs.duration_min || '255' }}
+          MAX_LIVE_BUFFERS: "3"
+          CLIP_PRE_SEC: "40"
+          CLIP_POST_SEC: "25"
+          COOLDOWN_SEC: "120"
+          MAX_CLIPS: "30"
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          OUT_DIR: out
+        run: python watcher.py
+
+      - name: Ham klipleri Artifact olarak yukle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: night-clips-${{ github.run_id }}
+          path: |
+            out/clips/*.mp4
+            out/manifest.jsonl
+          retention-days: 3
+          if-no-files-found: warn
