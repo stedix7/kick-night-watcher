@@ -273,29 +273,108 @@ def send_telegram(msg: str) -> None:
         pass
 
 
-async def chat_loop(targets: dict[int, str], detector: SimpleSpikeDetector, on_spike: Any, stop_at: float) -> None:
+def _negotiate_ws_url(client_id: str, sample_channel_id: int) -> str:
+    with c_req.Session(impersonate="chrome") as sess:
+        resp = sess.post(
+            f"https://web.kick.com/api/v1/realtime/channels/{sample_channel_id}/chat/connection",
+            json={
+                "client": {"id": client_id, "type": "web"},
+                "capabilities": {"accepted_providers": [{"provider": "centrifugo"}]},
+            },
+            timeout=12,
+        )
+        if resp.status_code == 200:
+            conns = resp.json().get("data", {}).get("connections", [])
+            if conns:
+                url = conns[0].get("credentials", {}).get("url")
+                if url:
+                    return str(url)
+    return DEFAULT_WS_URL
+
+
+def _fetch_guest_token(client_id: str) -> str:
+    with c_req.Session(impersonate="chrome") as sess:
+        resp = sess.post(
+            "https://web.kick.com/api/v1/realtime/auth/connection",
+            json={"client_id": client_id},
+            timeout=12,
+        )
+        resp.raise_for_status()
+        token = str(resp.json().get("data", {}).get("token") or "")
+        if not token:
+            raise RuntimeError("Kick Centrifugo misafir tokeni bos dondu")
+        return token
+
+
+def _parse_connect_ttl(raw_frame: str) -> int:
+    for line in raw_frame.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if "error" in obj:
+            raise RuntimeError(f"Centrifugo hatasi: {obj['error']}")
+        if "connect" in obj:
+            return max(300, int(obj["connect"].get("ttl", 2400) or 2400))
+    return 2400
+
+
+async def chat_loop(
+    targets: dict[int, tuple[str, int | None]],
+    detector: SimpleSpikeDetector,
+    on_spike: Any,
+    stop_at: float,
+) -> None:
+    msg_total = 0
+    last_stat = time.time()
     while time.time() < stop_at:
         if not targets:
             await asyncio.sleep(5)
             continue
         try:
-            with c_req.Session(impersonate="chrome") as sess:
-                tok_resp = sess.get("https://websockets.kick.com/viewer/v1/token", timeout=10)
-                token = str(tok_resp.json().get("data", {}).get("token") or "") if tok_resp.status_code == 200 else ""
-            if not token:
-                await asyncio.sleep(10)
-                continue
+            client_id = str(uuid.uuid4())
+            sample_ch = next((v[1] for v in list(targets.values()) if v[1]), None) or 1
+            ws_url = await asyncio.to_thread(_negotiate_ws_url, client_id, sample_ch)
+            token = await asyncio.to_thread(_fetch_guest_token, client_id)
             async with AsyncSession() as session:
-                ws = await session.ws_connect(DEFAULT_WS_URL, timeout=20)
+                ws = await session.ws_connect(ws_url, timeout=20)
                 try:
                     await ws.send_str(json.dumps({"connect": {"token": token, "name": "js"}, "id": 1}))
-                    await asyncio.wait_for(ws.recv_str(), timeout=12)
+                    first_raw = await asyncio.wait_for(ws.recv_str(), timeout=12)
+                    ttl = _parse_connect_ttl(first_raw)
                     msg_id = 2
-                    for cid in list(targets):
-                        await ws.send_str(json.dumps({"subscribe": {"channel": f"chatrooms.{cid}.v2"}, "id": msg_id}))
-                        msg_id += 1
-                    print(f"[WS] Baglandi: {', '.join(targets.values())}", flush=True)
+                    subscribed: set[int] = set()
+                    token_refresh_at = time.time() + max(60, ttl - 300)
+
+                    async def sync_subs() -> None:
+                        nonlocal msg_id
+                        desired = set(targets.keys())
+                        for cid in list(subscribed - desired):
+                            await ws.send_str(json.dumps({"unsubscribe": {"channel": f"chatrooms.{cid}.v2"}, "id": msg_id}))
+                            msg_id += 1
+                            subscribed.discard(cid)
+                        for cid in list(desired - subscribed):
+                            await ws.send_str(json.dumps({"subscribe": {"channel": f"chatrooms.{cid}.v2"}, "id": msg_id}))
+                            msg_id += 1
+                            subscribed.add(cid)
+
+                    await sync_subs()
+                    names = ", ".join(v[0] for v in list(targets.values()))
+                    print(f"[WS] Baglandi: {names} (ttl={ttl}s)", flush=True)
                     while time.time() < stop_at:
+                        if set(targets.keys()) != subscribed:
+                            await sync_subs()
+                        if time.time() >= token_refresh_at:
+                            new_tok = await asyncio.to_thread(_fetch_guest_token, client_id)
+                            await ws.send_str(json.dumps({"refresh": {"token": new_tok}, "id": msg_id}))
+                            msg_id += 1
+                            token_refresh_at = time.time() + max(60, ttl - 300)
+                        if time.time() - last_stat >= 300:
+                            print(f"[STAT] toplam_mesaj={msg_total} | kanallar={len(subscribed)}", flush=True)
+                            last_stat = time.time()
                         try:
                             raw = await asyncio.wait_for(ws.recv_str(), timeout=60)
                         except asyncio.TimeoutError:
@@ -318,19 +397,24 @@ async def chat_loop(targets: dict[int, str], detector: SimpleSpikeDetector, on_s
                                 continue
                             payload = pub_data.get("data")
                             if isinstance(payload, str):
-                                payload = json.loads(payload)
+                                try:
+                                    payload = json.loads(payload)
+                                except json.JSONDecodeError:
+                                    continue
                             if not isinstance(payload, dict):
                                 continue
                             ch_name = str(push.get("channel") or "")
                             parts = ch_name.split(".")
                             cid = int(payload.get("chatroom_id") or (parts[1] if len(parts) > 1 and parts[1].isdigit() else 0))
-                            slug = targets.get(cid)
-                            if not slug:
+                            meta = targets.get(cid)
+                            if not meta:
                                 continue
+                            slug = meta[0]
                             user = str((payload.get("sender") or {}).get("username") or "").strip()
                             text = str(payload.get("content") or payload.get("message") or "").strip()
                             if not user or not text:
                                 continue
+                            msg_total += 1
                             spike = detector.add_chat(slug, user, text, time.time())
                             if spike:
                                 on_spike(spike)
@@ -362,7 +446,7 @@ def main() -> None:
         raise RuntimeError("ffmpeg bulunamadi!")
 
     buffers: dict[str, LosslessBuffer] = {}
-    targets: dict[int, str] = {}
+    targets: dict[int, tuple[str, int | None]] = {}
     saved_count = 0
     count_lock = threading.Lock()
     manifest_lock = threading.Lock()
@@ -410,14 +494,16 @@ def main() -> None:
             live.sort(key=lambda x: x["viewer_count"], reverse=True)
             picked = live[:max_buf]
             active_slugs = {x["slug"] for x in picked}
-            targets.clear()
+            new_targets: dict[int, tuple[str, int | None]] = {}
             for info in picked:
                 s = info["slug"]
-                targets[info["chatroom_id"]] = s
+                new_targets[info["chatroom_id"]] = (s, info.get("channel_id"))
                 buf = buffers.setdefault(s, LosslessBuffer(s, out_root))
                 if not buf.is_running:
                     buf.start(info["playback_url"])
                     print(f"[BUF+] {s} baslatildi ({info['viewer_count']} izleyici)", flush=True)
+            targets.clear()
+            targets.update(new_targets)
             for s, buf in list(buffers.items()):
                 if s not in active_slugs and buf.is_running:
                     buf.stop()
