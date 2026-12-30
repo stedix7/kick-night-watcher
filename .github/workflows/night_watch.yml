@@ -42,10 +42,10 @@ jobs:
           WATCH_STREAMERS: ${{ github.event.inputs.streamers || secrets.WATCH_STREAMERS }}
           WATCH_DURATION_MIN: ${{ github.event.inputs.duration_min || '255' }}
           MAX_LIVE_BUFFERS: "3"
-          CLIP_PRE_SEC: "40"
-          CLIP_POST_SEC: "25"
-          COOLDOWN_SEC: "120"
-          MAX_CLIPS: "30"
+          CLIP_PRE_SEC: "30"
+          CLIP_POST_SEC: "20"
+          COOLDOWN_SEC: "180"
+          MAX_CLIPS: "10"
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           OUT_DIR: out
